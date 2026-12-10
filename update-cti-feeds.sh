@@ -1,439 +1,605 @@
+
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# This script is run on the webserver for creating and combing different CTI feeds into one for IPv4 and one for IPv6.
-# Duplicates are filtered, smaller subnets will be removed and the bigger subnets will be kept.
-
 # ============================================================
+# Threat Intelligence Feed Aggregator
+# Fast IPv4 / IPv6 processing with subnet overlap filtering
+# ============================================================
+
+# ----------------------------
 # Configuration
-# ============================================================
+# ----------------------------
 
-OUTPUT_DIR="/var/www/html/feeds"
+OUTPUT_DIR="/opt/nginx/www"
 
 OUTPUT_IPV4="${OUTPUT_DIR}/threat-feed-ipv4.json"
 OUTPUT_IPV6="${OUTPUT_DIR}/threat-feed-ipv6.json"
 
-WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
-
-# Add or remove feed URLs here.
 FEED_URLS=(
     # "https://example.com/another-threat-feed.txt"
     # "https://example.com/ipv4-feed.txt"
 )
 
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+RAW_FILE="${WORK_DIR}/raw.txt"
+
+IPV4_FILTERED="${WORK_DIR}/ipv4-filtered.txt"
+IPV6_FILTERED="${WORK_DIR}/ipv6-filtered.txt"
+
+IPV4_JSON="${WORK_DIR}/ipv4.json"
+IPV6_JSON="${WORK_DIR}/ipv6.json"
+
+STATS_FILE="${WORK_DIR}/stats.txt"
+
+# ----------------------------
+# Logging
+# ----------------------------
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
+
+section() {
+    echo
+    echo "============================================================"
+    echo " $*"
+    echo "============================================================"
+}
+
+# ----------------------------
+# Progress bar
+# ----------------------------
+
+progress_bar() {
+    local label="$1"
+    local current="$2"
+    local total="$3"
+    local width=35
+    local percent filled empty
+
+    (( total > 0 )) || total=1
+
+    percent=$((current * 100 / total))
+    (( percent > 100 )) && percent=100
+
+    filled=$((percent * width / 100))
+    empty=$((width - filled))
+
+    printf '\r%-22s [' "$label" >&2
+    printf '%*s' "$filled" '' | tr ' ' '#' >&2
+    printf '%*s' "$empty" '' | tr ' ' '-' >&2
+    printf '] %3d%% (%s/%s)' "$percent" "$current" "$total" >&2
+
+    if (( current >= total )); then
+        printf '\n' >&2
+    fi
+}
+
 # ============================================================
-# Dependencies
+# STEP 1 - INITIALIZATION
 # ============================================================
 
-for cmd in curl sort install mv wc tr cat grep date; do
+section "STEP 1 - INITIALIZATION"
+
+log "Checking required commands..."
+
+for cmd in curl python3 jq sort wc tr date mkdir mv; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "ERROR: Required command not found: $cmd" >&2
+        log "ERROR: Required command not found: $cmd"
         exit 1
     fi
 done
 
 if [[ ${#FEED_URLS[@]} -eq 0 ]]; then
-    echo "ERROR: No feed URLs configured." >&2
+    log "ERROR: No feed URLs configured."
     exit 1
 fi
 
 mkdir -p "$OUTPUT_DIR"
 
-# ============================================================
-# Temporary files
-# ============================================================
-
-RAW_FILE="${WORK_DIR}/raw.txt"
-IPV4_FILE="${WORK_DIR}/ipv4.txt"
-IPV6_FILE="${WORK_DIR}/ipv6.txt"
-IPV4_SORTED="${WORK_DIR}/ipv4-sorted.txt"
-IPV6_SORTED="${WORK_DIR}/ipv6-sorted.txt"
-IPV4_FILTERED="${WORK_DIR}/ipv4-filtered.txt"
-IPV6_FILTERED="${WORK_DIR}/ipv6-filtered.txt"
-
-touch "$RAW_FILE" "$IPV4_FILE" "$IPV6_FILE"
+log "Output directory: $OUTPUT_DIR"
+log "Configured feeds: ${#FEED_URLS[@]}"
+log "Python version: $(python3 --version)"
+log "JSON validator: $(jq --version)"
+log "Temporary directory: $WORK_DIR"
 
 # ============================================================
-# Download feeds
+# STEP 2 - DOWNLOAD FEEDS
 # ============================================================
 
-echo "Downloading threat feeds..."
+section "STEP 2 - DOWNLOADING THREAT FEEDS"
+
+FEED_SUCCESS=0
+FEED_FAILED=0
+FEED_NUMBER=0
+
+: > "$RAW_FILE"
 
 for url in "${FEED_URLS[@]}"; do
-    echo "Downloading: $url"
+    FEED_NUMBER=$((FEED_NUMBER + 1))
+    FEED_TEMP="${WORK_DIR}/feed-${FEED_NUMBER}.txt"
 
-    if ! curl \
+    log "Downloading feed ${FEED_NUMBER}/${#FEED_URLS[@]}"
+    log "URL: $url"
+
+    if curl \
         --fail \
         --silent \
         --show-error \
         --location \
+        --progress-bar \
         --connect-timeout 15 \
-        --max-time 120 \
-        "$url" >> "$RAW_FILE"; then
-        echo "WARNING: Failed to download $url" >&2
+        --max-time 300 \
+        --output "$FEED_TEMP" \
+        "$url"; then
+
+        cat "$FEED_TEMP" >> "$RAW_FILE"
+        printf '\n' >> "$RAW_FILE"
+
+        FEED_SUCCESS=$((FEED_SUCCESS + 1))
+
+        FEED_LINES=$(wc -l < "$FEED_TEMP" | tr -d ' ')
+        FEED_SIZE=$(du -h "$FEED_TEMP" | cut -f1)
+
+        log "SUCCESS: Downloaded $FEED_LINES lines ($FEED_SIZE)."
+    else
+        FEED_FAILED=$((FEED_FAILED + 1))
+        log "WARNING: Failed to download feed: $url"
     fi
 done
 
+RAW_LINES=$(wc -l < "$RAW_FILE" | tr -d ' ')
+
+log "Successful feeds: $FEED_SUCCESS"
+log "Failed feeds:     $FEED_FAILED"
+log "Downloaded lines: $RAW_LINES"
+
 if [[ ! -s "$RAW_FILE" ]]; then
-    echo "ERROR: No feed data downloaded." >&2
+    log "ERROR: No feed data downloaded. Existing JSON files preserved."
     exit 1
 fi
 
 # ============================================================
-# IP validation and conversion helpers
+# STEP 3 - FAST IP PARSING AND OVERLAP FILTERING
 # ============================================================
 
-ipv4_to_binary() {
-    local ip="$1"
-    local octet
-    local result=""
-    local number
+section "STEP 3 - PARSING AND FILTERING IP NETWORKS"
 
-    IFS='.' read -r -a parts <<< "$ip"
+log "Starting optimized Python IP processor..."
+log "Host addresses will be processed separately from subnets."
+log "Overlapping subnet detection uses sorted address ranges."
 
-    [[ ${#parts[@]} -eq 4 ]] || return 1
+python3 - "$RAW_FILE" "$IPV4_FILTERED" "$IPV6_FILTERED" "$STATS_FILE" <<'PYTHON'
+import sys
+import ipaddress
+import bisect
+from collections import defaultdict
 
-    for octet in "${parts[@]}"; do
-        [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+raw_file, ipv4_output, ipv6_output, stats_file = sys.argv[1:5]
 
-        number=$((10#$octet))
-        (( number >= 0 && number <= 255 )) || return 1
+BAR_WIDTH = 35
 
-        result+=$(printf '%08d' "$(echo "obase=2; $number" | bc 2>/dev/null | wc -c)")
-    done
+def progress(label, current, total):
+    if total <= 0:
+        total = 1
 
-    printf '%s\n' "$result"
-}
+    percent = min(100, current * 100 // total)
+    filled = percent * BAR_WIDTH // 100
+    empty = BAR_WIDTH - filled
 
-ipv4_to_binary() {
-    local ip="$1"
-    local octet
-    local result=""
-    local number
-    local bit
+    bar = "#" * filled + "-" * empty
 
-    IFS='.' read -r -a parts <<< "$ip"
-    [[ ${#parts[@]} -eq 4 ]] || return 1
+    sys.stderr.write(
+        f"\r{label:<22} [{bar}] "
+        f"{percent:3d}% ({current}/{total})"
+    )
+    sys.stderr.flush()
 
-    for octet in "${parts[@]}"; do
-        [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+    if current >= total:
+        sys.stderr.write("\n")
 
-        number=$((10#$octet))
-        (( number >= 0 && number <= 255 )) || return 1
 
-        bit=""
-        for ((i=7; i>=0; i--)); do
-            bit+=$(( (number >> i) & 1 ))
-        done
-        result+="$bit"
-    done
+def parse_feeds():
+    networks = {
+        4: set(),
+        6: set()
+    }
 
-    printf '%s\n' "$result"
-}
+    hosts = {
+        4: set(),
+        6: set()
+    }
 
-ipv6_to_binary() {
-    local ip="$1"
-    local expanded
-    local left right
-    local -a groups
-    local -a left_groups
-    local -a right_groups
-    local group
-    local number
-    local result=""
+    invalid = 0
 
-    # Remove surrounding whitespace.
-    ip="${ip//[[:space:]]/}"
+    with open(raw_file, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
 
-    # Reject IPv4-embedded IPv6 notation.
-    [[ "$ip" != *.* ]] || return 1
+    total = len(lines)
 
-    if [[ "$ip" == *::* ]]; then
-        left="${ip%%::*}"
-        right="${ip#*::}"
+    for index, raw_line in enumerate(lines, 1):
+        if index % 1000 == 0 or index == total:
+            progress("Parsing feeds", index, total)
 
-        if [[ -n "$left" ]]; then
-            IFS=':' read -r -a left_groups <<< "$left"
-        else
-            left_groups=()
-        fi
+        line = raw_line.split("#", 1)[0].strip()
 
-        if [[ -n "$right" ]]; then
-            IFS=':' read -r -a right_groups <<< "$right"
-        else
-            right_groups=()
-        fi
-
-        (( ${#left_groups[@]} + ${#right_groups[@]} < 8 )) || return 1
-
-        groups=("${left_groups[@]}")
-        for ((i=${#left_groups[@]} + ${#right_groups[@]}; i<8; i++)); do
-            groups+=("0")
-        done
-        groups+=("${right_groups[@]}")
-    else
-        IFS=':' read -r -a groups <<< "$ip"
-        [[ ${#groups[@]} -eq 8 ]] || return 1
-    fi
-
-    [[ ${#groups[@]} -eq 8 ]] || return 1
-
-    for group in "${groups[@]}"; do
-        [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-
-        number=$((16#$group))
-
-        for ((i=15; i>=0; i--)); do
-            result+=$(( (number >> i) & 1 ))
-        done
-    done
-
-    printf '%s\n' "$result"
-}
-
-normalize_ipv4() {
-    local ip="$1"
-    local prefix="$2"
-    local binary
-    local network=""
-
-    binary="$(ipv4_to_binary "$ip")" || return 1
-    [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
-    (( prefix >= 0 && prefix <= 32 )) || return 1
-
-    network="${binary:0:prefix}"
-    network+=$(printf '%0.s0' $(seq 1 $((32-prefix))))
-
-    local octets=()
-    local i
-    for ((i=0; i<32; i+=8)); do
-        octets+=( "$((2#${network:i:8}))" )
-    done
-
-    printf '%s/%s\n' "$(IFS=.; echo "${octets[*]}")" "$prefix"
-}
-
-normalize_ipv6() {
-    local ip="$1"
-    local prefix="$2"
-    local binary
-    local network=""
-    local group
-    local groups=()
-
-    binary="$(ipv6_to_binary "$ip")" || return 1
-    [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
-    (( prefix >= 0 && prefix <= 128 )) || return 1
-
-    network="${binary:0:prefix}"
-    network+=$(printf '%0.s0' $(seq 1 $((128-prefix))))
-
-    for ((i=0; i<128; i+=16)); do
-        group="${network:i:16}"
-        groups+=( "$(printf '%04x' "$((2#$group))")" )
-    done
-
-    printf '%s/%s\n' "$(IFS=:; echo "${groups[*]}")" "$prefix"
-}
-
-# ============================================================
-# Parse input lines
-# ============================================================
-
-echo "Parsing feed data..."
-
-while IFS= read -r line || [[ -n "$line" ]]; do
-    # Remove comments and whitespace.
-    line="${line%%#*}"
-    line="$(echo "$line" | tr -d '[:space:]')"
-
-    [[ -z "$line" ]] && continue
-
-    # Ignore URLs and other non-IP content.
-    [[ "$line" == */* ]] || line="${line}/32"
-
-    ip="${line%/*}"
-    prefix="${line##*/}"
-
-    if [[ "$ip" == *:* ]]; then
-        normalized="$(normalize_ipv6 "$ip" "$prefix" 2>/dev/null)" || continue
-        echo "$normalized" >> "$IPV6_FILE"
-    else
-        normalized="$(normalize_ipv4 "$ip" "$prefix" 2>/dev/null)" || continue
-        echo "$normalized" >> "$IPV4_FILE"
-    fi
-done < "$RAW_FILE"
-
-# ============================================================
-# Remove duplicates
-# ============================================================
-
-sort -u "$IPV4_FILE" > "$IPV4_SORTED"
-sort -u "$IPV6_FILE" > "$IPV6_SORTED"
-
-# ============================================================
-# Filter overlapping networks
-# ============================================================
-
-filter_overlaps() {
-    local input_file="$1"
-    local output_file="$2"
-    local family="$3"
-
-    local -a networks=()
-    local -a keys=()
-    local -a prefixes=()
-
-    local cidr
-    local ip
-    local prefix
-    local binary
-    local network
-    local last_end=""
-    local start
-    local end
-    local bits
-
-    while IFS= read -r cidr; do
-        [[ -n "$cidr" ]] || continue
-
-        ip="${cidr%/*}"
-        prefix="${cidr##*/}"
-
-        if [[ "$family" == "4" ]]; then
-            binary="$(ipv4_to_binary "$ip")" || continue
-            bits=32
-        else
-            binary="$(ipv6_to_binary "$ip")" || continue
-            bits=128
-        fi
-
-        network="${binary:0:prefix}"
-        network+=$(printf '%0.s0' $(seq 1 $((bits-prefix))))
-
-        networks+=("$cidr")
-        keys+=("$network")
-        prefixes+=("$prefix")
-    done < "$input_file"
-
-    # Sort by network address and then by prefix length.
-    local count=${#networks[@]}
-    local i j
-
-    for ((i=0; i<count; i++)); do
-        for ((j=i+1; j<count; j++)); do
-            if [[ "${keys[j]}" < "${keys[i]}" ]] ||
-               { [[ "${keys[j]}" == "${keys[i]}" ]] && (( prefixes[j] < prefixes[i] )); }; then
-                tmp="${keys[i]}"
-                keys[i]="${keys[j]}"
-                keys[j]="$tmp"
-
-                tmp="${networks[i]}"
-                networks[i]="${networks[j]}"
-                networks[j]="$tmp"
-
-                tmp="${prefixes[i]}"
-                prefixes[i]="${prefixes[j]}"
-                prefixes[j]="$tmp"
-            fi
-        done
-    done
-
-    : > "$output_file"
-
-    for ((i=0; i<count; i++)); do
-        start="${keys[i]}"
-        prefix="${prefixes[i]}"
-
-        if [[ "$family" == "4" ]]; then
-            bits=32
-        else
-            bits=128
-        fi
-
-        end="${start:0:prefix}"
-        end+=$(printf '%0.s1' $(seq 1 $((bits-prefix))))
-
-        if [[ -n "$last_end" && ! "$start" > "$last_end" ]]; then
+        if not line:
             continue
-        fi
 
-        echo "${networks[i]}" >> "$output_file"
-        last_end="$end"
-    done
-}
+        # Remove whitespace within entries.
+        line = "".join(line.split())
 
-echo "Filtering overlapping networks..."
+        if "/" not in line:
+            if ":" in line:
+                line += "/128"
+            else:
+                line += "/32"
 
-filter_overlaps "$IPV4_SORTED" "$IPV4_FILTERED" "4"
-filter_overlaps "$IPV6_SORTED" "$IPV6_FILTERED" "6"
+        try:
+            network = ipaddress.ip_network(line, strict=False)
+        except ValueError:
+            invalid += 1
+            continue
+
+        version = network.version
+
+        # Keep host entries separate from subnet entries.
+        if network.prefixlen == network.max_prefixlen:
+            hosts[version].add(network)
+        else:
+            networks[version].add(network)
+
+    return networks, hosts, invalid, total
+
+
+def filter_subnets(network_set, version):
+    """
+    Remove networks fully covered by an already accepted network.
+
+    CIDR blocks are either disjoint or one contains the other.
+    Sorting by network address and then shortest prefix first
+    allows a single linear sweep.
+    """
+
+    ordered = sorted(
+        network_set,
+        key=lambda n: (int(n.network_address), n.prefixlen)
+    )
+
+    accepted = []
+    last_end = -1
+
+    total = len(ordered)
+
+    for index, network in enumerate(ordered, 1):
+        if index % 1000 == 0 or index == total:
+            progress(f"IPv{version} subnets", index, total)
+
+        start = int(network.network_address)
+        end = int(network.broadcast_address)
+
+        # The network is already covered by an earlier network.
+        if start <= last_end:
+            continue
+
+        accepted.append(network)
+        last_end = end
+
+    return accepted, len(ordered) - len(accepted)
+
+
+def filter_hosts(host_set, accepted_subnets, version):
+    """
+    Check host addresses against sorted subnet ranges.
+
+    bisect finds the only possible containing subnet, avoiding
+    a comparison against every subnet for every host.
+    """
+
+    if not host_set:
+        return [], 0
+
+    ranges = [
+        (
+            int(network.network_address),
+            int(network.broadcast_address)
+        )
+        for network in accepted_subnets
+    ]
+
+    starts = [item[0] for item in ranges]
+
+    ordered_hosts = sorted(
+        host_set,
+        key=lambda n: int(n.network_address)
+    )
+
+    kept = []
+    removed = 0
+    total = len(ordered_hosts)
+
+    for index, host in enumerate(ordered_hosts, 1):
+        if index % 1000 == 0 or index == total:
+            progress(f"IPv{version} hosts", index, total)
+
+        address = int(host.network_address)
+
+        # Find the subnet with the nearest start address.
+        position = bisect.bisect_right(starts, address) - 1
+
+        if position >= 0 and address <= ranges[position][1]:
+            removed += 1
+        else:
+            kept.append(host)
+
+    return kept, removed
+
+
+def process_family(network_set, host_set, version, output_file):
+    print(
+        f"\nProcessing IPv{version}: "
+        f"{len(network_set)} subnets, {len(host_set)} host entries",
+        file=sys.stderr
+    )
+
+    accepted_subnets, removed_subnets = filter_subnets(
+        network_set, version
+    )
+
+    accepted_hosts, removed_hosts = filter_hosts(
+        host_set, accepted_subnets, version
+    )
+
+    # The final output is sorted by address and prefix.
+    result = sorted(
+        accepted_subnets + accepted_hosts,
+        key=lambda n: (int(n.network_address), n.prefixlen)
+    )
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        for network in result:
+            f.write(network.with_prefixlen + "\n")
+
+    return {
+        "subnets_input": len(network_set),
+        "hosts_input": len(host_set),
+        "subnets_kept": len(accepted_subnets),
+        "hosts_kept": len(accepted_hosts),
+        "subnets_removed": removed_subnets,
+        "hosts_removed": removed_hosts,
+        "total": len(result)
+    }
+
+
+networks, hosts, invalid, total_lines = parse_feeds()
+
+result4 = process_family(
+    networks[4], hosts[4], 4, ipv4_output
+)
+
+result6 = process_family(
+    networks[6], hosts[6], 6, ipv6_output
+)
+
+with open(stats_file, "w", encoding="utf-8") as f:
+    f.write(f"total_lines={total_lines}\n")
+    f.write(f"invalid={invalid}\n")
+
+    for version, result in ((4, result4), (6, result6)):
+        for key, value in result.items():
+            f.write(f"ipv{version}_{key}={value}\n")
+
+print("\nPython processing completed.", file=sys.stderr)
+PYTHON
+
+log "Python IP processing completed."
 
 # ============================================================
-# Generate JSON
+# STEP 4 - READ PROCESSING STATISTICS
 # ============================================================
 
-write_json() {
-    local input_file="$1"
-    local output_file="$2"
-    local timestamp="$3"
-    local temporary_file="${output_file}.tmp"
+section "STEP 4 - PROCESSING SUMMARY"
 
-    {
-        printf '{\n'
-        printf '  "last_updated": "%s",\n' "$timestamp"
-        printf '  "entries": [\n'
+# Stats are generated by our own Python process.
+source "$STATS_FILE"
 
-        local first=1
-        local entry
+VALID_IPV4=$((ipv4_subnets_input + ipv4_hosts_input))
+VALID_IPV6=$((ipv6_subnets_input + ipv6_hosts_input))
 
-        while IFS= read -r entry; do
-            [[ -n "$entry" ]] || continue
+IPV4_FINAL=$ipv4_total
+IPV6_FINAL=$ipv6_total
 
-            if (( first )); then
-                first=0
-            else
-                printf ',\n'
-            fi
+TOTAL_FINAL=$((IPV4_FINAL + IPV6_FINAL))
 
-            printf '    "%s"' "$entry"
-        done < "$input_file"
+log "Input lines:            $total_lines"
+log "Valid IPv4 entries:     $VALID_IPV4"
+log "Valid IPv6 entries:     $VALID_IPV6"
+log "Invalid entries:        $invalid"
 
-        printf '\n  ]\n'
-        printf '}\n'
-    } > "$temporary_file"
+echo
+log "IPv4 subnet entries:    $ipv4_subnets_input"
+log "IPv4 host entries:      $ipv4_hosts_input"
+log "IPv4 overlapping subnets removed: $ipv4_subnets_removed"
+log "IPv4 covered hosts removed:       $ipv4_hosts_removed"
+log "IPv4 final entries:     $IPV4_FINAL"
 
-    mv "$temporary_file" "$output_file"
-}
+echo
+log "IPv6 subnet entries:    $ipv6_subnets_input"
+log "IPv6 host entries:      $ipv6_hosts_input"
+log "IPv6 overlapping subnets removed: $ipv6_subnets_removed"
+log "IPv6 covered hosts removed:       $ipv6_hosts_removed"
+log "IPv6 final entries:     $IPV6_FINAL"
 
-IPV4_COUNT="$(wc -l < "$IPV4_FILTERED" | tr -d ' ')"
-IPV6_COUNT="$(wc -l < "$IPV6_FILTERED" | tr -d ' ')"
-
-TOTAL_COUNT=$((IPV4_COUNT + IPV6_COUNT))
-
-if (( TOTAL_COUNT == 0 )); then
-    echo "ERROR: No valid IP networks found. Existing output files are preserved." >&2
+if (( TOTAL_FINAL == 0 )); then
+    log "ERROR: No valid networks remain after filtering."
+    log "Existing JSON files are preserved."
     exit 1
 fi
 
-# Use one timestamp for both output files.
+# ============================================================
+# STEP 5 - GENERATE JSON
+# ============================================================
+
+section "STEP 5 - GENERATING JSON OUTPUT"
+
 UPDATE_TIMESTAMP="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-echo "Writing JSON files..."
+log "Update timestamp: $UPDATE_TIMESTAMP"
 
-write_json "$IPV4_FILTERED" "$OUTPUT_IPV4" "$UPDATE_TIMESTAMP"
-write_json "$IPV6_FILTERED" "$OUTPUT_IPV6" "$UPDATE_TIMESTAMP"
+log "Generating IPv4 JSON..."
+
+jq -Rn \
+    --arg timestamp "$UPDATE_TIMESTAMP" \
+    '[inputs | select(length > 0)] |
+    {last_updated: $timestamp, entries: .}' \
+    < "$IPV4_FILTERED" > "$IPV4_JSON"
+
+log "Generating IPv6 JSON..."
+
+jq -Rn \
+    --arg timestamp "$UPDATE_TIMESTAMP" \
+    '[inputs | select(length > 0)] |
+    {last_updated: $timestamp, entries: .}' \
+    < "$IPV6_FILTERED" > "$IPV6_JSON"
 
 # ============================================================
-# Summary
+# STEP 6 - VALIDATE JSON
 # ============================================================
 
+section "STEP 6 - VALIDATING JSON OUTPUT"
+
+log "Validating IPv4 JSON..."
+
+if ! jq -e --arg ts "$UPDATE_TIMESTAMP" '
+    type == "object"
+    and .last_updated == $ts
+    and (.entries | type == "array")
+    and all(.entries[];
+        type == "string"
+        and (contains(":") | not)
+        and test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$")
+    )
+' "$IPV4_JSON" >/dev/null; then
+    log "ERROR: IPv4 JSON validation failed."
+    exit 1
+fi
+
+log "IPv4 JSON validation: PASSED"
+
+log "Validating IPv6 JSON..."
+
+if ! jq -e --arg ts "$UPDATE_TIMESTAMP" '
+    type == "object"
+    and .last_updated == $ts
+    and (.entries | type == "array")
+    and all(.entries[];
+        type == "string"
+        and contains(":")
+        and test("^[0-9a-fA-F:]+/[0-9]{1,3}$")
+    )
+' "$IPV6_JSON" >/dev/null; then
+    log "ERROR: IPv6 JSON validation failed."
+    exit 1
+fi
+
+log "IPv6 JSON validation: PASSED"
+
+# Verify entry counts.
+VALIDATED_IPV4=$(jq '.entries | length' "$IPV4_JSON")
+VALIDATED_IPV6=$(jq '.entries | length' "$IPV6_JSON")
+
+if (( VALIDATED_IPV4 != IPV4_FINAL || VALIDATED_IPV6 != IPV6_FINAL )); then
+    log "ERROR: JSON entry count mismatch."
+    exit 1
+fi
+
+log "IPv4 entries validated: $VALIDATED_IPV4"
+log "IPv6 entries validated: $VALIDATED_IPV6"
+
+# ============================================================
+# STEP 7 - PUBLISH OUTPUT
+# ============================================================
+
+section "STEP 7 - PUBLISHING JSON FILES"
+
+# Stage both files in the destination directory.
+# This ensures the final rename stays on the same filesystem.
+
+STAGED_IPV4="${OUTPUT_IPV4}.tmp.$$"
+STAGED_IPV6="${OUTPUT_IPV6}.tmp.$$"
+
+cleanup_staged() {
+    rm -f "$STAGED_IPV4" "$STAGED_IPV6"
+}
+trap 'cleanup_staged; rm -rf "$WORK_DIR"' EXIT
+
+install -m 0644 "$IPV4_JSON" "$STAGED_IPV4"
+install -m 0644 "$IPV6_JSON" "$STAGED_IPV6"
+
+log "Publishing IPv4 JSON..."
+mv -f "$STAGED_IPV4" "$OUTPUT_IPV4"
+
+log "Publishing IPv6 JSON..."
+mv -f "$STAGED_IPV6" "$OUTPUT_IPV6"
+
+log "Both JSON files published successfully."
+
+# ============================================================
+# STEP 8 - FINAL SUMMARY
+# ============================================================
+
+section "STEP 8 - UPDATE SUMMARY"
+
 echo
-echo "Threat feed update completed."
-echo "Last updated (UTC): $UPDATE_TIMESTAMP"
-echo "IPv4 entries:       $IPV4_COUNT"
-echo "IPv6 entries:       $IPV6_COUNT"
-echo "Total entries:      $TOTAL_COUNT"
+echo "FEED DOWNLOAD SUMMARY"
+echo "---------------------"
+echo "Configured feeds:      ${#FEED_URLS[@]}"
+echo "Successfully fetched:  $FEED_SUCCESS"
+echo "Failed downloads:      $FEED_FAILED"
+
 echo
-echo "IPv4 JSON: $OUTPUT_IPV4"
-echo "IPv6 JSON: $OUTPUT_IPV6"
+echo "IP PROCESSING SUMMARY"
+echo "---------------------"
+echo "Valid IPv4 entries:    $VALID_IPV4"
+echo "Valid IPv6 entries:    $VALID_IPV6"
+echo "Invalid entries:       $invalid"
+
+echo
+echo "OVERLAP FILTERING"
+echo "-----------------"
+echo "IPv4 subnets removed:  $ipv4_subnets_removed"
+echo "IPv4 hosts removed:    $ipv4_hosts_removed"
+echo "IPv6 subnets removed:  $ipv6_subnets_removed"
+echo "IPv6 hosts removed:    $ipv6_hosts_removed"
+
+echo
+echo "FINAL FEED CONTENTS"
+echo "-------------------"
+echo "IPv4 networks:         $IPV4_FINAL"
+echo "IPv6 networks:         $IPV6_FINAL"
+echo "Total networks:        $TOTAL_FINAL"
+
+echo
+echo "JSON VALIDATION"
+echo "---------------"
+echo "IPv4 JSON:             PASSED"
+echo "IPv6 JSON:             PASSED"
+
+echo
+echo "OUTPUT FILES"
+echo "------------"
+echo "IPv4: $OUTPUT_IPV4"
+echo "IPv6: $OUTPUT_IPV6"
+
+echo
+echo "UPDATE TIMESTAMP (UTC)"
+echo "----------------------"
+echo "$UPDATE_TIMESTAMP"
+
+echo
+log "SUCCESS: Threat intelligence feeds updated successfully."
+echo
+
